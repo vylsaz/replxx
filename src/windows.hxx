@@ -4,40 +4,27 @@
 #include <conio.h>
 #include <windows.h>
 #include <io.h>
+#include <stdint.h>
 
 namespace replxx {
 
-static const int FOREGROUND_WHITE =
-		FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
-static const int BACKGROUND_WHITE =
-		BACKGROUND_RED | BACKGROUND_GREEN | BACKGROUND_BLUE;
-static const int INTENSITY = FOREGROUND_INTENSITY | BACKGROUND_INTENSITY;
+struct WinAttributes {
+public:
+	WORD _defaultAttr;
+	WORD _consoleAttr;
+	bool _bold;
 
-class WinAttributes {
- public:
-	WinAttributes() {
-		CONSOLE_SCREEN_BUFFER_INFO info;
-		GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info);
-		_defaultAttribute = info.wAttributes & INTENSITY;
-		_defaultColor = info.wAttributes & FOREGROUND_WHITE;
-		_defaultBackground = info.wAttributes & BACKGROUND_WHITE;
+	bool apply_sgr( char const* p, char const* final );
+private:
+	static WORD const FG;
+	static WORD const BG;
 
-		_consoleAttribute = _defaultAttribute;
-		_consoleColor = _defaultColor | _defaultBackground;
-	}
-
- public:
-	int _defaultAttribute;
-	int _defaultColor;
-	int _defaultBackground;
-
-	int _consoleAttribute;
-	int _consoleColor;
+	void apply_basic_sgr( uint8_t code );
+	void set_fg( WORD fg );
+	void set_bg( WORD bg );
 };
 
 int win_write( HANDLE, bool, char const*, int );
-
-extern WinAttributes WIN_ATTR;
 
 }
 
