@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 
 #include "windows.hxx"
 #include "terminal.hxx"
@@ -197,6 +198,90 @@ bool WinAttributes::apply_sgr( char const* p, char const* final ) {
 	return true;
 }
 
+static bool read_csi_params( char const* p, char const* final, int* params, int maxParams ) {
+	for ( int count( 0 ); ; ++ p ) {
+		if ( count == maxParams ) {
+			return false;
+		}
+		int value( 0 );
+		for ( ; ( p < final ) && ( *p != ';' ); ++ p ) {
+			if ( ( *p < '0' ) || ( *p > '9' ) ) {
+				return false;
+			}
+			value = value * 10 + ( *p - '0' );
+			if ( value > 65535 ) {
+				return false;
+			}
+		}
+		params[count++] = value;
+		if ( p == final ) {
+			return true;
+		}
+	}
+}
+
+static bool handle_cursor_position( HANDLE out_, char finalByte, int const* params ) {
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	if ( ! GetConsoleScreenBufferInfo( out_, &info ) ) {
+		return false;
+	}
+	int const n( std::max( params[0], 1 ) );
+	int const top( info.srWindow.Top );
+	int const bottom( info.srWindow.Bottom );
+	int const left( info.srWindow.Left );
+	int const right( info.srWindow.Right );
+	int row( info.dwCursorPosition.Y );
+	int col( info.dwCursorPosition.X );
+	switch ( finalByte ) {
+		case 'A': row = std::max( top, row - n ); break; // cursor up
+		case 'B': row = std::min( bottom, row + n ); break; // cursor down
+		case 'C': col = std::min( right, col + n ); break; // cursor forward (right)
+		case 'D': col = std::max( left, col - n ); break; // cursor backward (left)
+		case 'E': row = std::min( bottom, row + n ); col = left; break; // cursor down and move to beginning of line
+		case 'F': row = std::max( top, row - n ); col = left; break; // cursor up and move to beginning of line
+		case 'G': col = std::min( right, left + n - 1 ); break; // move cursor to column n (1-based)
+		case 'H':
+		case 'f': // move cursor to specified row and column (1-based)
+			int const x( std::max( params[1], 1 ) );
+			row = std::min( bottom, top + n - 1 );
+			col = std::min( right, left + x - 1 );
+			break;
+	}
+	COORD const pos = { static_cast<SHORT>( col ), static_cast<SHORT>( row ) };
+	return SetConsoleCursorPosition( out_, pos );
+}
+
+static bool handle_erase( HANDLE out_, char finalByte, int mode ) {
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	if ( ! GetConsoleScreenBufferInfo( out_, &info ) ) {
+		return false;
+	}
+	// assume the window spans the full buffer width
+	int const width( info.dwSize.X );
+	int const cursor( info.dwCursorPosition.Y * width + info.dwCursorPosition.X );
+	int first, last;
+	if ( finalByte == 'J' ) { // erase in display
+		first = info.srWindow.Top * width;
+		last = ( info.srWindow.Bottom + 1 ) * width - 1;
+	} else { // erase in line
+		first = info.dwCursorPosition.Y * width;
+		last = first + width - 1;
+	}
+	if ( mode == 0 ) { // 0: erase from cursor to end
+		first = std::max( first, cursor );
+	} else if ( mode == 1 ) { // 1: erase from start to cursor
+		last = std::min( last, cursor );
+	} // 2: erase all
+	if ( first > last ) {
+		return true;
+	}
+	COORD const start = { static_cast<SHORT>( first % width ), static_cast<SHORT>( first / width ) };
+	DWORD const len( static_cast<DWORD>( last - first + 1 ) );
+	DWORD written( 0 );
+	return FillConsoleOutputCharacterA( out_, ' ', len, start, &written )
+		&& FillConsoleOutputAttribute( out_, info.wAttributes, len, start, &written );
+}
+
 static char const* HandleEsc( HANDLE out_, char const* p, char const* end ) {
 	if ( p == end ) {
 		return end;
@@ -243,6 +328,37 @@ static char const* HandleEsc( HANDLE out_, char const* p, char const* end ) {
 			return nullptr;
 		}
 		current = next;
+	} else if ( strchr( "ABCDEFGHf", finalByte ) ) {
+		int params[2] = { 0, 0 };
+		int const maxParams( ( finalByte == 'H' ) || ( finalByte == 'f' ) ? 2 : 1 );
+		if ( ! read_csi_params( seqStart, seqFinal, params, maxParams ) ) {
+			// skip malformed sequence
+			return seqFinal + 1;
+		}
+		if ( ! handle_cursor_position( out_, finalByte, params ) ) {
+			return nullptr;
+		}
+	} else if ( ( finalByte == 'J' ) || ( finalByte == 'K' ) ) {
+		int mode( 0 );
+		if ( ! read_csi_params( seqStart, seqFinal, &mode, 1 ) || ( mode > 2 ) ) {
+			// skip malformed sequence
+			return seqFinal + 1;
+		}
+		if ( ! handle_erase( out_, finalByte, mode ) ) {
+			return nullptr;
+		}
+	} else if ( ( finalByte == 'h' ) || ( finalByte == 'l' ) ) {
+		if ( seqFinal - seqStart == 3 && memcmp( seqStart, "?25", 3 ) == 0 ) {
+			// handle cursor visibility
+			CONSOLE_CURSOR_INFO cursorInfo;
+			if ( ! GetConsoleCursorInfo( out_, &cursorInfo ) ) {
+				return nullptr;
+			}
+			cursorInfo.bVisible = finalByte == 'h';
+			if ( ! SetConsoleCursorInfo( out_, &cursorInfo ) ) {
+				return nullptr;
+			}
+		}
 	}
 	// otherwise skip unsupported escape sequence
 
@@ -266,8 +382,7 @@ int win_write( HANDLE out_, bool autoEscape_, char const* str_, int size_ ) {
 						WriteConsoleA( out_, s, static_cast<DWORD>( toWrite ), &nWritten, nullptr );
 						count += nWritten;
 						if ( static_cast<int>( nWritten ) != toWrite ) {
-							s = str_ = nullptr;
-							break;
+							return count;
 						}
 					}
 					s = HandleEsc( out_, str_ + 1, e );
